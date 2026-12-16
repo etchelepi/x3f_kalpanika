@@ -27,6 +27,7 @@ typedef struct {
 } x3f_image_levels_t;
 
 extern int x3f_get_gain(x3f_t *x3f, char *wb, double *gain);
+extern int x3f_get_digital_iso_gain(x3f_t *x3f, double *gain);
 extern int x3f_get_bmt_to_xyz(x3f_t *x3f, char *wb, double *bmt_to_xyz);
 extern int x3f_get_raw_to_xyz(x3f_t *x3f, char *wb, double *raw_to_xyz);
 

@@ -277,14 +277,46 @@ static void get_raw_neutral(double *raw_to_xyz, double *raw_neutral)
 #define INTERMEDIATE_UNIT ((1<<INTERMEDIATE_DEPTH) - 1)
 #define INTERMEDIATE_BIAS_FACTOR 4.0
 
+/* Per-layer digital gain [bottom, middle, top] that the camera's colour
+   calibration (raw_to_xyz, WB gains) assumes has been applied to the RAW
+   data. Present on the sd Quattro H (typically {4,4,2}). Returns 1 if the
+   CAMF entry exists, otherwise sets the gain to {1,1,1} and returns 0. */
+/* extern */ int x3f_get_digital_iso_gain(x3f_t *x3f, double *gain)
+{
+  int i;
+
+  if (x3f_get_camf_float_vector(x3f, "DigitalISOGain", gain)) {
+    for (i=0; i<3; i++)
+      if (!(gain[i] > 0.0)) break;
+    if (i == 3) {
+      x3f_printf(DEBUG, "DigitalISOGain = {%g,%g,%g}\n",
+		 gain[0], gain[1], gain[2]);
+      return 1;
+    }
+    x3f_printf(WARN, "Ignoring invalid DigitalISOGain {%g,%g,%g}\n",
+	       gain[0], gain[1], gain[2]);
+  }
+
+  gain[0] = gain[1] = gain[2] = 1.0;
+  return 0;
+}
+
 static int get_max_intermediate(x3f_t *x3f, char *wb,
 				double intermediate_bias,
 				uint32_t *max_intermediate)
 {
-  double gain[3], maxgain = 0.0;
+  double gain[3], dig_gain[3], maxgain = 0.0;
   int i;
 
   if (!x3f_get_gain(x3f, wb, gain)) return 0;
+
+  /* The WB gains assume DigitalISOGain has been applied. Include it so the
+     layers are balanced as the camera intends: x3f_expand_quattro transfers
+     top-layer detail into the lower layers 1:1 and the denoiser works on
+     layer differences, both of which need balanced layers. */
+  x3f_get_digital_iso_gain(x3f, dig_gain);
+  for (i=0; i<3; i++)
+    gain[i] *= dig_gain[i];
 
   /* Cap the gains to 1.0 to avoid clipping */
   for (i=0; i<3; i++)
@@ -589,8 +621,7 @@ static int preprocess_data(x3f_t *x3f, int fix_bad, char *wb, x3f_image_levels_t
   double scale[3], black_level[3], black_dev[3], intermediate_bias;
   int quattro = x3f_image_area_qtop(x3f, &qtop);
   int colors_in = quattro ? 2 : 3;
-  double digital_ISO_Gain[3];
-  int i;
+
   if (!x3f_image_area(x3f, &image) || image.channels < 3) return 0;
   if (quattro && (qtop.channels < 1 ||
 		  qtop.rows < 2*image.rows || qtop.columns < 2*image.columns))
@@ -628,19 +659,16 @@ static int preprocess_data(x3f_t *x3f, int fix_bad, char *wb, x3f_image_levels_t
   x3f_printf(DEBUG, "max_intermediate = {%u,%u,%u}\n",
 	     ilevels->white[0], ilevels->white[1], ilevels->white[2]);
 
-
-    if (x3f_get_camf_float_vector(x3f,"DigitalISOGain",digital_ISO_Gain)) {
-      x3f_printf(DEBUG, "digital_ISO_Gain = {%f,%f,%f}\n",
-	     digital_ISO_Gain[0], digital_ISO_Gain[1], digital_ISO_Gain[2]);
-    } else {
-      for (i = 0; i < 3; i ++) {
-          digital_ISO_Gain[i] = 1.0;
-      }
-    }
-
-  for (color = 0; color < 3; color++) {
-    scale[color] = ((ilevels->white[color] - ilevels->black[color]) / (max_raw[color] - black_level[color])) * digital_ISO_Gain[color]; 
-  }
+  /* NOTE: max_raw must map to ilevels->white (<= INTERMEDIATE_UNIT): the
+     Quattro expand/denoise multiplies by 4 in uint16 and the DNG writer
+     uses ilevels->white as WhiteLevel, so an extra gain here would clip
+     the highlights. DigitalISOGain is already in the per-layer white levels
+     (get_max_intermediate), capped so no layer exceeds INTERMEDIATE_UNIT.
+     Normalizing by white cancels it, so get_conv() and the DNG metadata
+     apply it again. */
+  for (color = 0; color < 3; color++)
+    scale[color] = (ilevels->white[color] - ilevels->black[color]) /
+      (max_raw[color] - black_level[color]);
 
   /* Preprocess image data (HUF/TRU->x3rgb16) */
   for (row = 0; row < image.rows; row++)
@@ -703,20 +731,17 @@ static int get_conv(x3f_t *x3f, x3f_color_encoding_t encoding, char *wb,
   double raw_to_xyz[9];	/* White point for XYZ is assumed to be D65 */
   double xyz_to_rgb[9];
   double raw_to_rgb[9];
-  double sensor_iso, capture_iso,iso_scaling;
+  double dig_gain[3], dig_gain_mat[9], raw_to_rgb_dig[9];
+  double sensor_iso, capture_iso, iso_scaling;
 
   if (x3f_get_camf_float(x3f, "SensorISO", &sensor_iso) &&
       x3f_get_camf_float(x3f, "CaptureISO", &capture_iso)) {
-
-
     x3f_printf(DEBUG, "SensorISO = %g\n", sensor_iso);
     x3f_printf(DEBUG, "CaptureISO = %g\n", capture_iso);
-    /*x3f_printf(DEBUG, "DigitalISO ma= %g\n", capture_iso);*/
-    iso_scaling = (capture_iso/sensor_iso) ;
-    
+    iso_scaling = capture_iso/sensor_iso;
   }
   else {
-    iso_scaling= 1.0;
+    iso_scaling = 1.0;
     x3f_printf(WARN, "Could not calculate ISO scaling, assuming %g\n",
 	       iso_scaling);
   }
@@ -752,11 +777,14 @@ static int get_conv(x3f_t *x3f, x3f_color_encoding_t encoding, char *wb,
   }
 
   x3f_3x3_3x3_mul(xyz_to_rgb, raw_to_xyz, raw_to_rgb);
-  x3f_scalar_3x3_mul(iso_scaling, raw_to_rgb, conv_matrix);
-  /* Convert the 3x1 matrix to a 3x3 matrix*/
-  /*x3f_3x3_diag(iso_scaling,iso_scaling_idenity);
-  x3f_3x3_3x3_mul(iso_scaling_idenity, raw_to_rgb, conv_matrix);*/
 
+  /* Per-layer DigitalISOGain (sd Quattro H) is applied here, on the raw
+     side of the matrix, rather than to the intermediate data, so that it
+     cannot clip the highlights. raw_to_xyz expects gained data. */
+  x3f_get_digital_iso_gain(x3f, dig_gain);
+  x3f_3x3_diag(dig_gain, dig_gain_mat);
+  x3f_3x3_3x3_mul(raw_to_rgb, dig_gain_mat, raw_to_rgb_dig);
+  x3f_scalar_3x3_mul(iso_scaling, raw_to_rgb_dig, conv_matrix);
 
   x3f_printf(DEBUG, "raw_to_rgb\n");
   x3f_3x3_print(DEBUG, raw_to_rgb);

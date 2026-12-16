@@ -301,7 +301,10 @@ x3f_return_t x3f_dump_raw_data_as_dng(x3f_t *x3f,
   uint64_t sub_ifds[1] = {0};
 
   double sensor_iso, capture_iso;
+  double baseline_exposure = 0.0;
+  int write_baseline_exposure = 0;
   double gain[3], gain_inv[3], gain_inv_mat[9];
+  double dig_gain[3];
   float as_shot_neutral[3], camera_calibration1[9];
   float black_level[3];
   uint32_t active_area[4];
@@ -349,8 +352,8 @@ x3f_return_t x3f_dump_raw_data_as_dng(x3f_t *x3f,
 
   if (x3f_get_camf_float(x3f, "SensorISO", &sensor_iso) &&
       x3f_get_camf_float(x3f, "CaptureISO", &capture_iso)) {
-    double baseline_exposure = log2(capture_iso/sensor_iso);
-    TIFFSetField(f_out, TIFFTAG_BASELINEEXPOSURE, baseline_exposure);
+    baseline_exposure = log2(capture_iso/sensor_iso);
+    write_baseline_exposure = 1;
   }
 
   ret = write_camera_profiles(x3f, wb, camera_profiles,
@@ -372,8 +375,38 @@ x3f_return_t x3f_dump_raw_data_as_dng(x3f_t *x3f,
     return X3F_ARGUMENT_ERROR;
   }
   x3f_3x1_invert(gain, gain_inv);
+
+  if (x3f_get_digital_iso_gain(x3f, dig_gain)) {
+    /* The stored data is NOT multiplied by DigitalISOGain (that would clip
+       the highlights at WhiteLevel), but the camera's colour calibration
+       expects it. Tell the raw converter via AnalogBalance, express the
+       neutral in stored-data units, and raise BaselineExposure so that the
+       default rendering is as bright as if the gain had been applied. */
+    double analog_balance[3], neutral_ref_max = 0.0, neutral_max = 0.0;
+    float analog_balance_f[3];
+    int i;
+
+    for (i=0; i<3; i++) {
+      if (gain_inv[i] > neutral_ref_max) neutral_ref_max = gain_inv[i];
+      analog_balance[i] = 1.0/dig_gain[i];
+      gain_inv[i] /= dig_gain[i];
+      if (gain_inv[i] > neutral_max) neutral_max = gain_inv[i];
+    }
+    vec_double_to_float(analog_balance, analog_balance_f, 3);
+    TIFFSetField(f_out, TIFFTAG_ANALOGBALANCE, 3, analog_balance_f);
+
+    baseline_exposure += log2(neutral_ref_max/neutral_max);
+    write_baseline_exposure = 1;
+    x3f_printf(DEBUG, "DNG AnalogBalance = {%g,%g,%g}, BaselineExposure = %g\n",
+	       analog_balance[0], analog_balance[1], analog_balance[2],
+	       baseline_exposure);
+  }
+
   vec_double_to_float(gain_inv, as_shot_neutral, 3);
   TIFFSetField(f_out, TIFFTAG_ASSHOTNEUTRAL, 3, as_shot_neutral);
+
+  if (write_baseline_exposure)
+    TIFFSetField(f_out, TIFFTAG_BASELINEEXPOSURE, baseline_exposure);
 
 #define WB_D65 "Overcast"
   if (!x3f_get_gain(x3f, WB_D65, gain)) {
